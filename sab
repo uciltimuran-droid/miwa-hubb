@@ -1,0 +1,267 @@
+-- MIWASO_Server (put this Script under ServerScriptService)
+-- Single-file server-side admin + Studio test harness + logging
+local Players = game:GetService("Players")
+local ServerStorage = game:GetService("ServerStorage")
+local RunService = game:GetService("RunService")
+local HttpService = game:GetService("HttpService") -- for unique IDs in logs
+
+-- Folder to hold remote(s)
+local hubFolder = Instance.new("Folder")
+hubFolder.Name = "MIWASOHub"
+hubFolder.Parent = script.Parent
+
+-- RemoteEvent for client -> server requests (clients can only request; server validates)
+local RE = Instance.new("RemoteEvent")
+RE.Name = "RE_RequestAction"
+RE.Parent = hubFolder
+
+-- Server-side config: allowed usernames (use real userids or keep usernames and resolve)
+local allowedUsernames = {
+    "GPXcelii", -- developer allowed (you)
+    -- add other dev usernames here
+}
+
+-- resolved allowed userId map
+local allowedUserIds = {}
+local function resolveAllowed()
+    for _, name in ipairs(allowedUsernames) do
+        local ok, id = pcall(function() return Players:GetUserIdFromNameAsync(name) end)
+        if ok and type(id) == "number" then
+            allowedUserIds[id] = true
+        else
+            warn("[MIWASO] Could not resolve user:", name)
+        end
+    end
+end
+resolveAllowed()
+
+-- keep resolution updated if needed (not strictly necessary)
+Players.PlayerAdded:Connect(function(player)
+    -- no-op; allowedUserIds used for checks
+end)
+
+-- Simple logger: stores small log objects under ServerStorage.MIWASO_Logs
+local logsFolder = ServerStorage:FindFirstChild("MIWASO_Logs")
+if not logsFolder then
+    logsFolder = Instance.new("Folder")
+    logsFolder.Name = "MIWASO_Logs"
+    logsFolder.Parent = ServerStorage
+end
+
+local function writeLog(entryTable)
+    local key = "log_" .. HttpService:GenerateGUID(false)
+    local value = Instance.new("StringValue")
+    value.Name = key
+    value.Value = HttpService:JSONEncode(entryTable)
+    value.Parent = logsFolder
+    print("[MIWASO LOG]", entryTable)
+end
+
+local function isAllowed(player)
+    if not player then return false end
+    return allowedUserIds[player.UserId] == true
+end
+
+-- Example game-adaptation helpers (these are safe templates; adapt to your real data model)
+local function findBrainrotInstanceFromPlayer(player)
+    -- adapt to your storage - examples:
+    if player:FindFirstChild("Data") and player.Data:FindFirstChild("Brainrot") then
+        return player.Data.Brainrot, "Data"
+    end
+    if player.Backpack and player.Backpack:FindFirstChild("Brainrot") then
+        return player.Backpack.Brainrot, "Tool"
+    end
+    if player.Character and player.Character:FindFirstChild("Brainrot") then
+        return player.Character.Brainrot, "Character"
+    end
+    return nil
+end
+
+local function transferBrainrot(fromPlayer, toPlayer)
+    local inst, where = findBrainrotInstanceFromPlayer(fromPlayer)
+    if not inst then return false, "no brainrot found on source" end
+
+    -- Example safe transfer pattern: clone template data OR move instance if it is intended
+    if where == "Tool" or where == "Character" then
+        inst.Parent = toPlayer.Backpack
+        return true
+    elseif where == "Data" then
+        local clone = inst:Clone()
+        clone.Parent = (toPlayer:FindFirstChild("Data") or toPlayer)
+        inst:Destroy()
+        return true
+    end
+    return false, "unknown storage"
+end
+
+local function teleportToBase(player, baseName)
+    local baseFolder = workspace:FindFirstChild("Bases")
+    if not baseFolder then return false, "Bases folder missing" end
+    local base = baseFolder:FindFirstChild(baseName)
+    if not base then return false, "base not found" end
+    if not (player.Character and player.Character:FindFirstChild("HumanoidRootPart")) then
+        return false, "no character"
+    end
+    player.Character.HumanoidRootPart.CFrame = base:GetPivot()
+    return true
+end
+
+local function setInvisible(targetPlayer, enable)
+    if not targetPlayer.Character then return false, "no character" end
+    for _, part in ipairs(targetPlayer.Character:GetDescendants()) do
+        if part:IsA("BasePart") then
+            -- server-authoritative: we change transparency but avoid destroying or hiding collisions lightly
+            part.Transparency = enable and 1 or 0
+            part.CanCollide = not enable
+        elseif part:IsA("Decal") then
+            part.Transparency = enable and 1 or 0
+        end
+    end
+    return true
+end
+
+local function setWalkSpeed(targetPlayer, speed)
+    if not targetPlayer.Character then return false, "no character" end
+    local hum = targetPlayer.Character:FindFirstChildOfClass("Humanoid")
+    if not hum then return false, "no humanoid" end
+    local num = tonumber(speed)
+    if not num or num < 0 or num > 500 then return false, "invalid speed" end -- validation boundary
+    hum.WalkSpeed = num
+    return true
+end
+
+local flyingPlayers = {}
+local function setFly(targetPlayer, enable)
+    if not targetPlayer.Character then return false, "no character" end
+    local hrp = targetPlayer.Character:FindFirstChild("HumanoidRootPart")
+    local hum = targetPlayer.Character:FindFirstChildOfClass("Humanoid")
+    if not hrp or not hum then return false, "incomplete" end
+
+    if enable then
+        if hrp:FindFirstChild("MIWASO_FlyBV") then return true end
+        local bv = Instance.new("BodyVelocity")
+        bv.Name = "MIWASO_FlyBV"
+        bv.MaxForce = Vector3.new(1e5,1e5,1e5)
+        bv.Velocity = Vector3.new(0,0,0)
+        bv.Parent = hrp
+        flyingPlayers[targetPlayer] = true
+    else
+        local bv = hrp:FindFirstChild("MIWASO_FlyBV")
+        if bv then bv:Destroy() end
+        flyingPlayers[targetPlayer] = nil
+    end
+    return true
+end
+
+local function spawnBrainrotAt(player, brainrotName)
+    local templates = ServerStorage:FindFirstChild("Brainrots")
+    if not templates then return false, "no Brainrots folder" end
+    local tmpl = templates:FindFirstChild(brainrotName)
+    if not tmpl then return false, "template not found" end
+    local clone = tmpl:Clone()
+    clone.Parent = workspace
+    if player.Character and player.Character:FindFirstChild("HumanoidRootPart") then
+        local hrp = player.Character.HumanoidRootPart
+        if clone:IsA("Model") and clone.PrimaryPart then
+            clone:SetPrimaryPartCFrame(hrp.CFrame * CFrame.new(0,5,-5))
+        elseif clone:IsA("BasePart") then
+            clone.Position = hrp.Position + Vector3.new(0,5,-5)
+        end
+    end
+    return true
+end
+
+-- central request handler (server authoritative)
+RE.OnServerEvent:Connect(function(player, request)
+    local timestamp = os.time()
+    local logEntry = {
+        action = "REQUEST_RECEIVED",
+        player = player.Name,
+        userId = player.UserId,
+        request = request,
+        time = timestamp
+    }
+    writeLog(logEntry)
+
+    -- validate shape
+    if type(request) ~= "table" or type(request.action) ~= "string" then
+        writeLog({ action="INVALID_REQUEST_FORMAT", player=player.Name, request=request, time=os.time() })
+        return
+    end
+
+    -- permission check
+    if not isAllowed(player) then
+        writeLog({ action="UNAUTHORIZED_ATTEMPT", player=player.Name, userId=player.UserId, req=request, time=os.time() })
+        warn("[MIWASO] Unauthorized attempt by", player.Name)
+        return
+    end
+
+    -- handle actions (each action includes server validation + bounded inputs)
+    local action = request.action
+    local params = request.params or {}
+    local ok, msg
+
+    if action == "TeleportToBase" then
+        ok, msg = teleportToBase(player, params.baseName or "Home")
+    elseif action == "SetInvisible" then
+        local target = Players:FindFirstChild(params.targetName or player.Name)
+        if target then ok, msg = setInvisible(target, params.enable) else ok,msg=false,"target not found" end
+    elseif action == "StealBrainrot" then
+        local sourceName = params.sourceName
+        local source = Players:FindFirstChild(sourceName)
+        if source and source ~= player then
+            ok, msg = transferBrainrot(source, player)
+        else
+            ok,msg=false,"invalid source"
+        end
+    elseif action == "SetWalkSpeed" then
+        local target = Players:FindFirstChild(params.targetName or player.Name)
+        if target then ok,msg = setWalkSpeed(target, params.speed) else ok,msg=false,"target not found" end
+    elseif action == "SetFly" then
+        local target = Players:FindFirstChild(params.targetName or player.Name)
+        if target then ok,msg = setFly(target, params.enable) else ok,msg=false,"target not found" end
+    elseif action == "SpawnBrainrot" then
+        ok,msg = spawnBrainrotAt(player, params.brainName)
+    else
+        ok,msg = false, "unknown action"
+    end
+
+    writeLog({ action="REQUEST_RESULT", player=player.Name, request=request, success = ok == true, msg = msg, time = os.time() })
+    if not ok then
+        warn("[MIWASO] Action failed:", msg)
+    end
+end)
+
+-- ============================
+-- Studio-only test harness
+-- ============================
+-- For controlled anti-cheat testing: when in Studio, you can fire this BindableEvent from server command bar
+-- or via a Studio-only LocalScript to simulate malformed requests. It will call the same handler logic
+-- but only when RunService:IsStudio() is true (so it cannot be used in live game).
+
+if RunService:IsStudio() then
+    local BindableFolder = Instance.new("Folder")
+    BindableFolder.Name = "MIWASO_Studio"
+    BindableFolder.Parent = hubFolder
+
+    local TestRequest = Instance.new("BindableEvent")
+    TestRequest.Name = "TestRequest" -- Use this for server-side test calls
+    TestRequest.Parent = BindableFolder
+
+    -- Example: TestRequest:Fire(somePlayer, { action = "StealBrainrot", params = { sourceName = "OtherPlayer" } })
+    TestRequest.Event:Connect(function(simPlayer, fakeRequest)
+        -- Only allow when in Studio and simPlayer is actually a Player object to keep realism
+        if typeof(simPlayer) ~= "Instance" or not simPlayer:IsA("Player") then
+            warn("[MIWASO] Studio TestRequest requires a Player instance as first argument")
+            return
+        end
+        -- Reuse the same validation path by manually invoking the OnServerEvent logic
+        -- NOTE: we will simply call the same checks as if the player fired RE
+        -- For safety we do not call RE:FireServer (clients -> server), we directly run internal logic:
+        RE.OnServerEvent:Fire(simPlayer, fakeRequest) -- simulate incoming event for accurate flow in Studio
+    end)
+
+    print("[MIWASO] Studio test harness active under MIWASOHub.MIWASO_Studio.TestRequest")
+end
+
+print("[MIWASO] Server module loaded. MIWASOHub.RE_RequestAction ready.")
